@@ -186,6 +186,71 @@ class TestCliAndHttpApi(unittest.TestCase):
             server.coordinator.close()
             thread.join(timeout=3)
 
+    def test_http_malformed_byte_isolated_with_original_offset_and_good_frame_enqueued(self) -> None:
+        server = create_http_server("127.0.0.1", 0, self._tmp.name)
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            _, body_p = self._http_json(base, "POST", "/api/v1/passes", {"sat_id": "LEO-77"})
+            sid = body_p["session"]["session_id"]
+            # One illegal 0xFF byte (base64 /w==), then a legal frame.
+            st_c1, _ = self._http_json(
+                base, "POST", f"/api/v1/passes/{sid}/chunks", {"chunk_b64": "/w==", "eof": False}
+            )
+            self.assertEqual(st_c1, 200)
+            frame = build_wire_frame(1, "LEO-77", {"op": "TELEM_PING", "band": "Ka"}).decode("utf-8")
+            st_c2, _ = self._http_json(
+                base, "POST", f"/api/v1/passes/{sid}/chunks", {"chunk_text": frame, "eof": True}
+            )
+            self.assertEqual(st_c2, 200)
+
+            st_q, q_body = self._http_json(base, "GET", "/api/v1/satellites/LEO-77/queue")
+            self.assertEqual(st_q, 200)
+            self.assertEqual([q["seq"] for q in q_body["uplink_queue"]], [1])
+            self.assertEqual(len(q_body["quarantined"]), 1)
+            bad = q_body["quarantined"][0]
+            self.assertEqual(bad["reason_code"], "MALFORMED_UTF8_BYTE")
+            self.assertEqual(bad["byte_offset"], 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+            server.coordinator.close()
+            thread.join(timeout=3)
+
+    def test_http_lost_quote_recovers_and_enqueues_following_frame(self) -> None:
+        server = create_http_server("127.0.0.1", 0, self._tmp.name)
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            _, body_p = self._http_json(base, "POST", "/api/v1/passes", {"sat_id": "LEO-78"})
+            sid = body_p["session"]["session_id"]
+            damaged = '@CMD[seq=1,sat=LEO-78] {"op":"TELEM_PING","band":"Ka} @END '
+            good = build_wire_frame(2, "LEO-78", {"op": "TELEM_PING", "band": "X"}).decode("utf-8")
+            # Split across two requests to also exercise cross-chunk recovery.
+            self._http_json(
+                base, "POST", f"/api/v1/passes/{sid}/chunks",
+                {"chunk_text": damaged + good[:20], "eof": False},
+            )
+            _, _ = self._http_json(
+                base, "POST", f"/api/v1/passes/{sid}/chunks",
+                {"chunk_text": good[20:], "eof": True},
+            )
+            st_q, q_body = self._http_json(base, "GET", "/api/v1/satellites/LEO-78/queue")
+            self.assertEqual(st_q, 200)
+            self.assertEqual([q["seq"] for q in q_body["uplink_queue"]], [2])
+            self.assertEqual(
+                [q["reason_code"] for q in q_body["quarantined"]], ["MALFORMED_TOKEN"]
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            server.coordinator.close()
+            thread.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()

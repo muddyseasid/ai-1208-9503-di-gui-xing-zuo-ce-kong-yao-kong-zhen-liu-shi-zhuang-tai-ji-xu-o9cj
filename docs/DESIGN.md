@@ -37,6 +37,12 @@ orbit_cmd_machine (四态协议状态机与显式栈嵌套保护)
 3. **增量解析与版本核验**：`wire_text_decoder -> directive_tokenizer -> orbit_cmd_machine` 仅依赖当前会话的局部状态机，不跨会话共享缓冲；`seq_replay_shield` 读取 `constellation_wal_db` 的当前活跃版本与对应卫星 `highest_committed_seq` 执行版本与单调序号双校验。
 4. **原子提交与并发防覆盖**：`uplink_commit_gate` 使用 `idempotency_key` 幂等键和 `lock_revision` 条件更新推进卫星最高序号；若并发请求携带陈旧 `lock_revision`，事务拒绝写入，防止旧水位覆盖新状态。
 5. **过境取消与异常恢复**：过境提前终止或会话取消时，`orbit_cmd_machine` 将未闭合半帧交由 `bad_frame_sink` 落库隔离；单帧出现语法错位、超深嵌套或校验码错误时，状态机切入重同步模式跳过坏段并定位下一个 `@CMD[` 同步头。
+6. **引号丢失与畸形字节恢复**：`wire_text_decoder` 在解码时为每个输出字符记录其起始绝对字节偏移（`DecodedChunk.char_byte_starts`），非法 UTF-8 字节以 `MALFORMED_UTF8_BYTE`、EOF 残尾以 `TRUNCATED_UTF8_EOF` 携带原始字节偏移直接进入隔离槽，替换字符（U+FFFD）不再被误记为协议跳转错误。`directive_tokenizer` 在字符串态内增量匹配 `@CMD[` 同步头（标记可跨分块续接）：确认完整同步头即终止未闭合字符串（`MALFORMED_TOKEN`）并从该位置恢复词法解析，保证同行后续完整合法帧照常入队；普通字符串内容里的 `@` 与注释中的同步头文本不会触发误恢复。`orbit_cmd_machine` 据此维护帧/载荷的字节级跨度，`uplink_commit_gate` 持久化字节区间，使任意切分与整包的入队序列、`source_span` 与隔离起始字节偏移严格一致。
+
+## 5. 性能与内存边界
+
+- 基准对照（`cli bench`）：切分无关的字节偏移记账与同步头探测增加固定的每字符开销，吞吐不低于基准的 80%，`tracemalloc` 峰值内存不超过基准的 2 倍。
+- 偏移映射仅保存与当前解码块字符等长的整数序列，随块处理即时释放，不做全流字符串缓存，避免二次拼接与内存无界增长。
 
 ## 4. 并发与只读容器兼容
 

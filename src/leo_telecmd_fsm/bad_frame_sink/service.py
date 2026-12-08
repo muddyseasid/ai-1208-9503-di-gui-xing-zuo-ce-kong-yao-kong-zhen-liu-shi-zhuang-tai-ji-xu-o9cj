@@ -27,6 +27,8 @@ _REASON_TO_CATEGORY: dict[str, QuarantineCategory] = {
     "ILLEGAL_TRANSITION": QuarantineCategory.PROTOCOL_SYNTAX,
     "NESTING_LIMIT": QuarantineCategory.PROTOCOL_SYNTAX,
     "MALFORMED_TOKEN": QuarantineCategory.PROTOCOL_SYNTAX,
+    "MALFORMED_UTF8_BYTE": QuarantineCategory.PROTOCOL_SYNTAX,
+    "TRUNCATED_UTF8_EOF": QuarantineCategory.INTEGRITY_FAILURE,
     "MISSING_HEADER_FIELD": QuarantineCategory.PROTOCOL_SYNTAX,
     "INVALID_SEQ_HEADER": QuarantineCategory.PROTOCOL_SYNTAX,
     "INVALID_HEADER_FIELD": QuarantineCategory.PROTOCOL_SYNTAX,
@@ -147,6 +149,9 @@ class BadFrameSink:
         byte_offset: int = 0,
     ) -> QuarantineRecord:
         target_sat = fault.sat_id or sat_id
+        # Prefer the split-independent absolute byte span carried by the fault;
+        # fall back to the caller-provided chunk offset for legacy callers.
+        absolute_byte = fault.byte_start if getattr(fault, "byte_start", -1) >= 0 else byte_offset
         return self._store.record_quarantine(
             session_id=session_id,
             sat_id=target_sat,
@@ -155,8 +160,33 @@ class BadFrameSink:
             reason_code=fault.reason_code,
             detail=fault.detail,
             raw_excerpt=self._clip_excerpt(fault.raw_excerpt),
-            byte_offset=byte_offset,
+            byte_offset=absolute_byte,
             char_offset=fault.char_start,
+        )
+
+    def quarantine_byte_anomaly(
+        self,
+        session_id: str,
+        sat_id: str,
+        ephemeris_version: str,
+        kind: str,
+        byte_offset: int,
+        char_offset: int,
+        raw_hex: str,
+        detail: str,
+    ) -> QuarantineRecord:
+        reason = "TRUNCATED_UTF8_EOF" if kind == "TRUNCATED_UTF8_EOF" else "MALFORMED_UTF8_BYTE"
+        excerpt = f"0x{raw_hex}" if raw_hex else ""
+        return self._store.record_quarantine(
+            session_id=session_id,
+            sat_id=sat_id,
+            seq_opt=None,
+            ephemeris_version=ephemeris_version,
+            reason_code=reason,
+            detail=detail,
+            raw_excerpt=self._clip_excerpt(excerpt),
+            byte_offset=byte_offset,
+            char_offset=char_offset,
         )
 
     def quarantine_frame(
@@ -170,6 +200,7 @@ class BadFrameSink:
         byte_offset: int = 0,
     ) -> QuarantineRecord:
         excerpt = f"@CMD[seq={frame.header.seq},sat={frame.header.sat_id}] {frame.canonical_json}"
+        absolute_byte = frame.frame_byte_start if getattr(frame, "frame_byte_start", -1) >= 0 else byte_offset
         return self._store.record_quarantine(
             session_id=session_id,
             sat_id=sat_id or frame.header.sat_id,
@@ -178,7 +209,7 @@ class BadFrameSink:
             reason_code=reason_code,
             detail=detail,
             raw_excerpt=self._clip_excerpt(excerpt),
-            byte_offset=byte_offset,
+            byte_offset=absolute_byte,
             char_offset=frame.frame_span_start,
         )
 

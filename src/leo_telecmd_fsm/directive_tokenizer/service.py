@@ -44,6 +44,22 @@ _ST_STRING_UNI = 6
 _ST_WORD = 7
 _ST_OVERFLOW_WORD = 8
 _ST_OVERFLOW_STRING = 9
+_ST_MARKER = 10
+_ST_OVERFLOW_MARKER = 11
+
+_SYNC_MARKER = "@CMD["
+
+# Cache UTF-8 byte widths per code point so token bookkeeping never has to
+# re-encode characters just to compute split-independent byte offsets.
+_CHAR_WIDTH_CACHE: dict[str, int] = {}
+
+
+def _char_width(ch: str) -> int:
+    width = _CHAR_WIDTH_CACHE.get(ch)
+    if width is None:
+        width = len(ch.encode("utf-8"))
+        _CHAR_WIDTH_CACHE[ch] = width
+    return width
 
 
 def _is_word_start(ch: str) -> bool:
@@ -59,7 +75,10 @@ class DirectiveTokenizer:
         self._cfg = config or TokenizerConfig()
         self._state = _ST_IDLE
         self._pos = 0
+        self._byte_pos = 0
         self._tok_start = 0
+        self._tok_byte_start = 0
+        self._tok_byte_end = 0
         self._raw_buf: list[str] = []
         self._val_buf: list[str] = []
         self._uni_hex: list[str] = []
@@ -73,6 +92,11 @@ class DirectiveTokenizer:
         self._bracket_depth = 0
         self._max_bracket_depth = 0
         self._overflow_esc = False
+        # Incremental recovery: a @CMD[ sync header may be split across chunks.
+        self._marker_match: list[str] = []
+        self._marker_byte_start = 0
+        self._marker_char_start = 0
+        self._resync_events = 0
 
     def stats(self) -> TokenizerStats:
         return TokenizerStats(
@@ -84,18 +108,28 @@ class DirectiveTokenizer:
             max_bracket_depth_seen=self._max_bracket_depth,
         )
 
-    def feed_decoded(self, chunk: DecodedChunk) -> list[DirectiveToken]:
-        return self.feed_text(chunk.text)
+    @property
+    def resync_events(self) -> int:
+        return self._resync_events
 
-    def feed_text(self, text: str) -> list[DirectiveToken]:
+    def feed_decoded(self, chunk: DecodedChunk) -> list[DirectiveToken]:
+        return self.feed_text(chunk.text, byte_starts=chunk.char_byte_starts)
+
+    def feed_text(self, text: str, byte_starts: tuple[int, ...] | list[int] | None = None) -> list[DirectiveToken]:
         out: list[DirectiveToken] = []
         i = 0
         n = len(text)
+        n_starts = len(byte_starts) if byte_starts is not None else 0
         while i < n:
             ch = text[i]
-            reprocess = self._step_char(ch, out)
+            byte_at = byte_starts[i] if n_starts and i < n_starts else self._byte_pos
+            reprocess = self._step_char(ch, byte_at, out)
             if not reprocess:
                 self._pos += 1
+                if n_starts and i + 1 < n_starts:
+                    self._byte_pos = byte_starts[i + 1]
+                else:
+                    self._byte_pos = byte_at + _char_width(ch)
                 i += 1
         return out
 
@@ -107,18 +141,36 @@ class DirectiveTokenizer:
             self._comments_skipped += 1
             self._state = _ST_IDLE
         elif self._state == _ST_SLASH:
-            self._emit(out, TokenKind.ERROR, "UNEXPECTED_CHAR", "/", self._tok_start, self._pos)
+            self._emit(out, TokenKind.ERROR, "UNEXPECTED_CHAR", "/", self._tok_start, self._pos,
+                       self._tok_byte_start, self._byte_pos)
             self._state = _ST_IDLE
-        elif self._state in (_ST_STRING, _ST_STRING_ESC, _ST_STRING_UNI, _ST_OVERFLOW_STRING):
-            raw = "".join(self._raw_buf)
-            self._reset_string_buffers()
-            self._emit(out, TokenKind.ERROR, "UNTERMINATED_STRING", raw, self._tok_start, self._pos)
-            self._state = _ST_IDLE
+        elif self._state in (
+            _ST_STRING, _ST_STRING_ESC, _ST_STRING_UNI,
+            _ST_OVERFLOW_STRING, _ST_MARKER, _ST_OVERFLOW_MARKER,
+        ):
+            if self._state in (_ST_MARKER, _ST_OVERFLOW_MARKER) and self._marker_match:
+                # A dangling partial marker at EOF is ordinary string content.
+                matched = "".join(self._marker_match)
+                self._marker_match = []
+                self._raw_buf.append(matched)
+                self._val_buf.append(matched)
+                self._state = _ST_STRING
+            if self._state == _ST_OVERFLOW_MARKER:
+                # Overflow strings keep no buffered content; nothing to emit.
+                self._state = _ST_IDLE
+            else:
+                raw = "".join(self._raw_buf)
+                byte_end = self._byte_pos
+                self._reset_string_buffers()
+                self._emit(out, TokenKind.ERROR, "UNTERMINATED_STRING", raw, self._tok_start, self._pos,
+                           self._tok_byte_start, byte_end)
+                self._state = _ST_IDLE
         elif self._state == _ST_WORD:
             self._flush_word(out)
         elif self._state == _ST_OVERFLOW_WORD:
             self._state = _ST_IDLE
-        self._emit(out, TokenKind.EOF, "", "", self._pos, self._pos)
+        self._marker_match = []
+        self._emit(out, TokenKind.EOF, "", "", self._pos, self._pos, self._byte_pos, self._byte_pos)
         return out
 
     def _emit(
@@ -129,8 +181,15 @@ class DirectiveTokenizer:
         raw_lexeme: str,
         start: int,
         end: int,
+        byte_start: int | None = None,
+        byte_end: int | None = None,
     ) -> None:
-        tok = DirectiveToken(kind=kind, value=value, raw_lexeme=raw_lexeme, char_start=start, char_end=end)
+        if byte_start is None:
+            byte_start = self._tok_byte_start
+        if byte_end is None:
+            byte_end = self._tok_byte_end if self._tok_byte_end >= byte_start else self._byte_pos
+        tok = DirectiveToken(kind=kind, value=value, raw_lexeme=raw_lexeme, char_start=start, char_end=end,
+                             byte_start=byte_start, byte_end=byte_end)
         out.append(tok)
         self._tokens_emitted += 1
         if kind == TokenKind.ERROR:
@@ -158,13 +217,14 @@ class DirectiveTokenizer:
 
     def _flush_pending_surrogate(self) -> None:
         if self._pending_high_surrogate is not None:
-            self._val_buf.append("\ufffd")
+            self._val_buf.append("�")
             self._pending_high_surrogate = None
 
     def _flush_directive(self, out: list[DirectiveToken]) -> None:
         raw = "".join(self._raw_buf)
         self._raw_buf.clear()
         self._state = _ST_IDLE
+        self._tok_byte_end = self._byte_pos
         if raw == "@END":
             self._emit(out, TokenKind.END_MARKER, raw, raw, self._tok_start, self._pos)
         elif raw == "@CANCEL":
@@ -176,13 +236,59 @@ class DirectiveTokenizer:
         raw = "".join(self._raw_buf)
         self._raw_buf.clear()
         self._state = _ST_IDLE
+        self._tok_byte_end = self._byte_pos
         if _STRICT_NUM_RE.match(raw):
             normalized = raw.replace("_", "")
             self._emit(out, TokenKind.NUMBER, normalized, raw, self._tok_start, self._pos)
         else:
             self._emit(out, TokenKind.IDENT, raw, raw, self._tok_start, self._pos)
 
-    def _step_char(self, ch: str, out: list[DirectiveToken]) -> bool:
+    # -- Incremental sync-marker recovery ----------------------------------
+
+    def _begin_marker(self, ch: str, byte_at: int) -> None:
+        self._marker_match = [ch]
+        self._marker_byte_start = byte_at
+        self._marker_char_start = self._pos
+
+    def _step_marker(self, ch: str, byte_at: int, out: list[DirectiveToken]) -> bool:
+        """Process a char while tentatively matching the @CMD[ sync header.
+
+        Returns True when the char was consumed by marker matching.
+        """
+        expect = _SYNC_MARKER[len(self._marker_match)]
+        if ch == expect:
+            self._marker_match.append(ch)
+            if len(self._marker_match) == len(_SYNC_MARKER):
+                self._abort_runaway_string(out, byte_at + 1)
+                self._emit(
+                    out, TokenKind.CMD_OPEN, _SYNC_MARKER, _SYNC_MARKER,
+                    self._marker_char_start, self._pos + 1,
+                    self._marker_byte_start, byte_at + 1,
+                )
+                self._marker_match = []
+                self._state = _ST_IDLE
+            return True
+        # False prefix: the buffered marker chars were ordinary string content.
+        self._flush_pending_surrogate()
+        matched = "".join(self._marker_match)
+        self._raw_buf.append(matched)
+        self._val_buf.append(matched)
+        self._marker_match = []
+        self._state = _ST_STRING
+        return False
+
+    def _abort_runaway_string(self, out: list[DirectiveToken], byte_end: int) -> None:
+        raw = "".join(self._raw_buf)
+        self._reset_string_buffers()
+        self._emit(
+            out, TokenKind.ERROR, "UNTERMINATED_STRING", raw,
+            self._tok_start, self._marker_char_start, self._tok_byte_start, self._marker_byte_start,
+        )
+        self._resync_events += 1
+
+    # -- Main per-char state machine ---------------------------------------
+
+    def _step_char(self, ch: str, byte_at: int, out: list[DirectiveToken]) -> bool:
         st = self._state
         if st == _ST_IDLE:
             if ch in (" ", "\t", "\r", "\n"):
@@ -192,29 +298,34 @@ class DirectiveTokenizer:
                 return False
             if ch == "/":
                 self._tok_start = self._pos
+                self._tok_byte_start = byte_at
                 self._state = _ST_SLASH
                 return False
             if ch == "@":
                 self._tok_start = self._pos
+                self._tok_byte_start = byte_at
                 self._raw_buf = ["@"]
                 self._state = _ST_DIRECTIVE
                 return False
             if ch == '"':
                 self._tok_start = self._pos
+                self._tok_byte_start = byte_at
                 self._reset_string_buffers()
                 self._raw_buf.append('"')
                 self._state = _ST_STRING
                 return False
             single = _SINGLE_CHAR_TOKENS.get(ch)
             if single is not None:
-                self._emit(out, single, ch, ch, self._pos, self._pos + 1)
+                self._emit(out, single, ch, ch, self._pos, self._pos + 1, byte_at, byte_at + 1)
                 return False
             if _is_word_start(ch):
                 self._tok_start = self._pos
+                self._tok_byte_start = byte_at
                 self._raw_buf = [ch]
                 self._state = _ST_WORD
                 return False
-            self._emit(out, TokenKind.ERROR, "UNEXPECTED_CHAR", ch, self._pos, self._pos + 1)
+            self._emit(out, TokenKind.ERROR, "UNEXPECTED_CHAR", ch, self._pos, self._pos + 1,
+                       byte_at, byte_at + _char_width(ch))
             return False
 
         if st == _ST_COMMENT:
@@ -227,7 +338,8 @@ class DirectiveTokenizer:
             if ch == "/":
                 self._state = _ST_COMMENT
                 return False
-            self._emit(out, TokenKind.ERROR, "UNEXPECTED_CHAR", "/", self._tok_start, self._pos)
+            self._emit(out, TokenKind.ERROR, "UNEXPECTED_CHAR", "/", self._tok_start, self._pos,
+                       self._tok_byte_start, byte_at)
             self._state = _ST_IDLE
             return True
 
@@ -237,7 +349,8 @@ class DirectiveTokenizer:
                 raw = "".join(self._raw_buf)
                 self._raw_buf.clear()
                 self._state = _ST_IDLE
-                self._emit(out, TokenKind.CMD_OPEN, raw, raw, self._tok_start, self._pos + 1)
+                self._emit(out, TokenKind.CMD_OPEN, raw, raw, self._tok_start, self._pos + 1,
+                           self._tok_byte_start, byte_at + 1)
                 return False
             if ch.isalnum() or ch == "_":
                 if len(self._raw_buf) < 32:
@@ -251,6 +364,7 @@ class DirectiveTokenizer:
                 if len(self._raw_buf) >= self._cfg.max_token_chars:
                     excerpt = "".join(self._raw_buf[:64])
                     self._raw_buf.clear()
+                    self._tok_byte_end = byte_at
                     self._emit(out, TokenKind.ERROR, "TOKEN_TOO_LONG", excerpt, self._tok_start, self._pos)
                     self._state = _ST_OVERFLOW_WORD
                     return False
@@ -265,6 +379,13 @@ class DirectiveTokenizer:
             self._state = _ST_IDLE
             return True
 
+        if st == _ST_MARKER:
+            if self._step_marker(ch, byte_at, out):
+                return False
+            # Marker match just failed: _step_marker restored _ST_STRING; the
+            # current char is reprocessed below as ordinary string content.
+            st = _ST_STRING
+
         if st == _ST_STRING:
             if ch == "\\":
                 self._raw_buf.append(ch)
@@ -278,6 +399,7 @@ class DirectiveTokenizer:
                 err = self._string_err
                 self._reset_string_buffers()
                 self._state = _ST_IDLE
+                self._tok_byte_end = byte_at + 1
                 if err is not None:
                     self._emit(out, TokenKind.ERROR, err, raw, self._tok_start, self._pos + 1)
                 else:
@@ -287,13 +409,21 @@ class DirectiveTokenizer:
                 raw = "".join(self._raw_buf)
                 self._reset_string_buffers()
                 self._state = _ST_IDLE
+                self._tok_byte_end = byte_at
                 self._emit(out, TokenKind.ERROR, "UNTERMINATED_STRING", raw, self._tok_start, self._pos)
                 return True
             if len(self._raw_buf) >= self._cfg.max_token_chars:
                 excerpt = "".join(self._raw_buf[:64])
                 self._reset_string_buffers()
+                self._tok_byte_end = byte_at
                 self._emit(out, TokenKind.ERROR, "TOKEN_TOO_LONG", excerpt, self._tok_start, self._pos)
                 self._state = _ST_OVERFLOW_STRING
+                return False
+            if ch == "@":
+                # Tentatively recognize an embedded @CMD[ sync header so a lost
+                # quote cannot swallow the following legal frame.
+                self._begin_marker(ch, byte_at)
+                self._state = _ST_MARKER
                 return False
             self._flush_pending_surrogate()
             self._raw_buf.append(ch)
@@ -339,7 +469,7 @@ class DirectiveTokenizer:
                             combined = 0x10000 + ((hi - 0xD800) << 10) + (code - 0xDC00)
                             self._val_buf.append(chr(combined))
                         else:
-                            self._val_buf.append("\ufffd")
+                            self._val_buf.append("�")
                     else:
                         self._flush_pending_surrogate()
                         self._val_buf.append(chr(code))
@@ -351,6 +481,11 @@ class DirectiveTokenizer:
             self._state = _ST_STRING
             return True
 
+        if st == _ST_OVERFLOW_MARKER:
+            if self._step_overflow_marker(ch, byte_at, out):
+                return False
+            st = _ST_OVERFLOW_STRING
+
         if st == _ST_OVERFLOW_STRING:
             if self._overflow_esc:
                 self._overflow_esc = False
@@ -358,8 +493,33 @@ class DirectiveTokenizer:
             if ch == "\\":
                 self._overflow_esc = True
                 return False
+            if ch == "@":
+                # Even inside an over-long runaway string, an embedded sync
+                # header must be able to restart the enqueue path.
+                self._begin_marker(ch, byte_at)
+                self._state = _ST_OVERFLOW_MARKER
+                return False
             if ch in ('"', "\n", "\r"):
                 self._state = _ST_IDLE
             return False
 
+        return False
+
+    def _step_overflow_marker(self, ch: str, byte_at: int, out: list[DirectiveToken]) -> bool:
+        expect = _SYNC_MARKER[len(self._marker_match)]
+        if ch == expect:
+            self._marker_match.append(ch)
+            if len(self._marker_match) == len(_SYNC_MARKER):
+                self._marker_match = []
+                self._emit(
+                    out, TokenKind.CMD_OPEN, _SYNC_MARKER, _SYNC_MARKER,
+                    self._marker_char_start, self._pos + 1,
+                    self._marker_byte_start, byte_at + 1,
+                )
+                self._resync_events += 1
+                self._state = _ST_IDLE
+            return True
+        # False prefix: resume ordinary overflow skipping.
+        self._marker_match = []
+        self._state = _ST_OVERFLOW_STRING
         return False

@@ -35,6 +35,8 @@ class DirectiveToken:
     raw_lexeme: str
     char_start: int
     char_end: int
+    byte_start: int = -1
+    byte_end: int = -1
 
     @property
     def span(self) -> tuple[int, int]:
@@ -47,6 +49,8 @@ class DirectiveToken:
             "raw_lexeme": self.raw_lexeme,
             "char_start": self.char_start,
             "char_end": self.char_end,
+            "byte_start": self.byte_start,
+            "byte_end": self.byte_end,
         }
 
 

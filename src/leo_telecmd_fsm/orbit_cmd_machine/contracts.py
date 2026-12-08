@@ -58,6 +58,10 @@ class SealedTelecommandFrame:
     frame_span_end: int
     payload_span_start: int
     payload_span_end: int
+    frame_byte_start: int = -1
+    frame_byte_end: int = -1
+    payload_byte_start: int = -1
+    payload_byte_end: int = -1
 
     @property
     def opcode(self) -> str:
@@ -73,6 +77,8 @@ class SealedTelecommandFrame:
             "buffered_only": self.buffered_only,
             "frame_span": [self.frame_span_start, self.frame_span_end],
             "payload_span": [self.payload_span_start, self.payload_span_end],
+            "frame_byte_span": [self.frame_byte_start, self.frame_byte_end],
+            "payload_byte_span": [self.payload_byte_start, self.payload_byte_end],
         }
 
 
@@ -106,6 +112,8 @@ class ProtocolFaultEvent:
     char_start: int
     char_end: int
     raw_excerpt: str
+    byte_start: int = -1
+    byte_end: int = -1
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)

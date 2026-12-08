@@ -82,6 +82,7 @@ class ConstellationWalStore:
             self._conn.execute(f"PRAGMA {pragma};")
         with self._lock:
             self._conn.executescript(_SCHEMA_SQL)
+        self._active_policy_cache: EphemerisPolicyRecord | None = None
         self._seed_default_policy(default_version, max_delta_v_mps, max_slew_deg, max_burn_sec)
 
     @contextmanager
@@ -143,9 +144,13 @@ class ConstellationWalStore:
 
     def get_active_policy(self) -> EphemerisPolicyRecord:
         with self._lock:
+            if self._active_policy_cache is not None:
+                return self._active_policy_cache
             meta = self._conn.execute("SELECT active_version_id, catalog_revision FROM ephemeris_meta WHERE singleton_id = 1").fetchone()
             row = self._conn.execute("SELECT * FROM ephemeris_versions WHERE version_id = ?", (meta["active_version_id"],)).fetchone()
-            return self._row_to_policy(row, meta["active_version_id"], int(meta["catalog_revision"]))
+            policy = self._row_to_policy(row, meta["active_version_id"], int(meta["catalog_revision"]))
+            self._active_policy_cache = policy
+            return policy
 
     def list_policies(self) -> list[EphemerisPolicyRecord]:
         with self._lock:
@@ -191,7 +196,9 @@ class ConstellationWalStore:
                     (PassSessionStatus.STALE_VERSION.value, now, PassSessionStatus.OPEN.value, new_active),
                 )
             row = conn.execute("SELECT * FROM ephemeris_versions WHERE version_id = ?", (version_id,)).fetchone()
-            return self._row_to_policy(row, new_active, new_rev)
+            record = self._row_to_policy(row, new_active, new_rev)
+        self._active_policy_cache = None
+        return record
 
     def switch_active_policy(self, version_id: str, expected_catalog_revision: int) -> EphemerisPolicyRecord:
         with self._write_tx() as conn:
@@ -208,7 +215,9 @@ class ConstellationWalStore:
                 "UPDATE pass_sessions SET status = ?, updated_at = ? WHERE status = ? AND bound_ephemeris_version != ?",
                 (PassSessionStatus.STALE_VERSION.value, now, PassSessionStatus.OPEN.value, version_id),
             )
-            return self._row_to_policy(row, version_id, new_rev)
+            record = self._row_to_policy(row, version_id, new_rev)
+        self._active_policy_cache = None
+        return record
 
     def upsert_pass_session(self, session_id: str, sat_id: str, ground_station: str, bound_ephemeris_version: str) -> PassSessionCheckpoint:
         now = time.time()

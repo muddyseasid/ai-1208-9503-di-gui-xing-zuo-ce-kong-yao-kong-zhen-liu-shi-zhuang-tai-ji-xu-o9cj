@@ -52,7 +52,10 @@ def _run_stream_capture(raw: bytes, sat_id: str, mode: str, seed: int) -> dict[s
                 "decisions": dec_out,
                 "watermark_seq": status["watermark"]["highest_committed_seq"],
                 "queue": [{"seq": i["seq"], "opcode": i["opcode"], "crc32_hex": i["crc32_hex"], "source_span": i["source_span"], "payload": i["payload"]} for i in status["uplink_queue"]],
-                "quarantined": [{"seq": i["seq"], "reason_code": i["reason_code"], "char_offset": i["char_offset"]} for i in status["quarantined"]],
+                "quarantined": [
+                    {"seq": i["seq"], "reason_code": i["reason_code"], "char_offset": i["char_offset"], "byte_offset": i["byte_offset"]}
+                    for i in status["quarantined"]
+                ],
             }
         finally:
             coord.close()
@@ -169,12 +172,22 @@ def run_fuzz(seed: int, iterations: int, data_dir: str) -> dict[str, Any]:
             buf.extend(build_wire_frame(11, sat_id, {"op": "TELEM_PING", "band": "X"}, crc_override="deadbeef"))
         else:
             buf.extend(build_wire_frame(9, sat_id, {"op": "TELEM_PING", "band": "S"}))
-        buf.extend(build_wire_frame(
-            12, sat_id,
-            {"op": "ORBIT_BURN", "delta_v_mps": 2.0 + (it % 4), "burn_sec": 18.0, "thruster": "MAIN-B", "note": "恢复机动🚀", "auth_primary": "op-1", "auth_secondary": "op-2"},
-        ))
+        if it % 4 == 0:
+            # A quote-damaged frame (lost closing quote, no newline guard) must
+            # be isolated while the following complete legal frame still enqueues.
+            buf.extend(f'@CMD[seq=11,sat={sat_id}] {{"op":"TELEM_PING","band":"Z}} @END '.encode("ascii"))
+            buf.extend(build_wire_frame(12, sat_id, {"op": "TELEM_PING", "band": "Q"}))
+            buf.extend(build_wire_frame(
+                13, sat_id,
+                {"op": "ORBIT_BURN", "delta_v_mps": 2.0 + (it % 4), "burn_sec": 18.0, "thruster": "MAIN-B", "note": "恢复机动🚀", "auth_primary": "op-1", "auth_secondary": "op-2"},
+            ))
+        else:
+            buf.extend(build_wire_frame(
+                12, sat_id,
+                {"op": "ORBIT_BURN", "delta_v_mps": 2.0 + (it % 4), "burn_sec": 18.0, "thruster": "MAIN-B", "note": "恢复机动🚀", "auth_primary": "op-1", "auth_secondary": "op-2"},
+            ))
         if it % 2 == 1:
-            buf.extend(f'@CMD[seq=13,sat={sat_id}] {{"op":"THERMAL_POLL"'.encode("utf-8"))
+            buf.extend(f'@CMD[seq=14,sat={sat_id}] {{"op":"THERMAL_POLL"'.encode("utf-8"))
 
         raw, it_seed = bytes(buf), rng.randint(1, 1_000_000)
         res_w = _run_stream_capture(raw, sat_id, "whole", it_seed)

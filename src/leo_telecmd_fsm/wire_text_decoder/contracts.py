@@ -31,6 +31,7 @@ class DecodedChunk:
     byte_end: int
     anomalies: tuple[ByteSpanAnomaly, ...]
     combining_marks_in_chunk: int
+    char_byte_starts: tuple[int, ...] = ()
 
     @property
     def char_length(self) -> int:
@@ -45,6 +46,7 @@ class DecodedChunk:
             "byte_end": self.byte_end,
             "anomalies": [item.to_dict() for item in self.anomalies],
             "combining_marks_in_chunk": self.combining_marks_in_chunk,
+            "char_byte_starts": list(self.char_byte_starts),
         }
 
 

@@ -52,8 +52,11 @@ class OrbitCommandMachine:
         self._hdr_attrs: dict[str, str] = {}
         self._parsed_header: FrameHeader | None = None
         self._frame_start = 0
+        self._frame_byte_start = 0
         self._payload_start = 0
         self._payload_end = 0
+        self._payload_byte_start = 0
+        self._payload_byte_end = 0
         self._stack: list[_ContainerFrame] = []
         self._completed_payload: dict[str, Any] | None = None
         self._early_emitted = False
@@ -76,10 +79,15 @@ class OrbitCommandMachine:
     def has_uncommitted_partial(self) -> bool:
         return self._state in (MachineState.UPLINK_PARSE, MachineState.VERIFY_WAIT)
 
-    def cancel(self, char_offset: int = 0, reason: str = "operator_cancel") -> list[MachineEvent]:
+    def cancel(self, char_offset: int = 0, reason: str = "operator_cancel", byte_offset: int = -1) -> list[MachineEvent]:
         events: list[MachineEvent] = []
         if self._state in (MachineState.UPLINK_PARSE, MachineState.VERIFY_WAIT):
-            events.append(self._make_fault("PASS_CANCELLED_PARTIAL", f"pass cancelled ({reason}) in {self._state.value}", self._frame_start, max(char_offset, self._frame_start)))
+            end_byte = byte_offset if byte_offset >= 0 else self._frame_byte_start
+            events.append(self._make_fault(
+                "PASS_CANCELLED_PARTIAL", f"pass cancelled ({reason}) in {self._state.value}",
+                self._frame_start, max(char_offset, self._frame_start),
+                byte_start=self._frame_byte_start, byte_end=max(end_byte, self._frame_byte_start),
+            ))
             self._clear_frame_state()
         self._state = MachineState.CANCELLED
         return events
@@ -101,6 +109,8 @@ class OrbitCommandMachine:
         self._early_emitted = False
         self._excerpt_parts.clear()
         self._payload_start = self._payload_end = 0
+        self._payload_byte_start = self._payload_byte_end = 0
+        self._frame_byte_start = 0
 
     def _current_sat_and_seq(self) -> tuple[str | None, int | None]:
         if self._parsed_header is not None:
@@ -113,21 +123,38 @@ class OrbitCommandMachine:
             seq_opt = None
         return sat, seq_opt
 
-    def _make_fault(self, reason_code: str, detail: str, start: int, end: int, fallback_raw: str = "") -> ProtocolFaultEvent:
+    def _make_fault(
+        self,
+        reason_code: str,
+        detail: str,
+        start: int,
+        end: int,
+        fallback_raw: str = "",
+        byte_start: int = -1,
+        byte_end: int = -1,
+    ) -> ProtocolFaultEvent:
         self._fault_count += 1
         sat, seq_opt = self._current_sat_and_seq()
         excerpt = " ".join(self._excerpt_parts) if self._excerpt_parts else fallback_raw
-        return ProtocolFaultEvent(reason_code, detail, sat, seq_opt, start, end, excerpt[:240])
+        if byte_start < 0:
+            byte_start = self._frame_byte_start
+        if byte_end < 0:
+            byte_end = byte_start
+        return ProtocolFaultEvent(reason_code, detail, sat, seq_opt, start, end, excerpt[:240], byte_start, byte_end)
 
     def _start_new_frame(self, tok: DirectiveToken) -> None:
         self._clear_frame_state()
         self._state = MachineState.UPLINK_PARSE
         self._in_header = True
         self._frame_start = tok.char_start
+        self._frame_byte_start = tok.byte_start if tok.byte_start >= 0 else tok.char_start
         self._excerpt_parts.append(tok.raw_lexeme)
 
     def _fail_and_resync(self, events: list[MachineEvent], code: str, detail: str, tok: DirectiveToken, restart_on_open: bool = False) -> None:
-        events.append(self._make_fault(code, detail, self._frame_start, tok.char_end, tok.raw_lexeme))
+        events.append(self._make_fault(
+            code, detail, self._frame_start, tok.char_end, tok.raw_lexeme,
+            byte_start=self._frame_byte_start, byte_end=tok.byte_end if tok.byte_end >= 0 else tok.char_end,
+        ))
         self._clear_frame_state()
         if restart_on_open and tok.kind == TokenKind.CMD_OPEN:
             self._start_new_frame(tok)
@@ -137,7 +164,12 @@ class OrbitCommandMachine:
     def _step_token(self, tok: DirectiveToken, events: list[MachineEvent]) -> None:
         if tok.kind == TokenKind.EOF:
             if self._state in (MachineState.UPLINK_PARSE, MachineState.VERIFY_WAIT):
-                events.append(self._make_fault("TRUNCATED_EOF", f"unexpected EOF in state {self._state.value}", self._frame_start, tok.char_end))
+                events.append(self._make_fault(
+                    "TRUNCATED_EOF", f"unexpected EOF in state {self._state.value}",
+                    self._frame_start, tok.char_end,
+                    byte_start=self._frame_byte_start,
+                    byte_end=tok.byte_end if tok.byte_end >= 0 else tok.char_end,
+                ))
                 self._clear_frame_state()
                 self._state = MachineState.WARMUP
             elif self._state == MachineState.RESYNC_SEEK:
@@ -145,11 +177,16 @@ class OrbitCommandMachine:
             return
 
         if self._state == MachineState.CANCELLED:
-            events.append(self._make_fault("SESSION_CANCELLED", f"token {tok.kind.value} after cancellation", tok.char_start, tok.char_end, tok.raw_lexeme))
+            events.append(self._make_fault(
+                "SESSION_CANCELLED", f"token {tok.kind.value} after cancellation",
+                tok.char_start, tok.char_end, tok.raw_lexeme,
+                byte_start=tok.byte_start if tok.byte_start >= 0 else tok.char_start,
+                byte_end=tok.byte_end if tok.byte_end >= 0 else tok.char_end,
+            ))
             return
 
         if tok.kind == TokenKind.CANCEL_MARKER:
-            events.extend(self.cancel(char_offset=tok.char_end, reason="wire_cancel_marker"))
+            events.extend(self.cancel(char_offset=tok.char_end, reason="wire_cancel_marker", byte_offset=tok.byte_end))
             return
 
         if self._state == MachineState.RESYNC_SEEK:
@@ -161,7 +198,12 @@ class OrbitCommandMachine:
             if tok.kind == TokenKind.CMD_OPEN:
                 self._start_new_frame(tok)
             else:
-                events.append(self._make_fault("ILLEGAL_TRANSITION", f"unexpected {tok.kind.value} in WARMUP", tok.char_start, tok.char_end, tok.raw_lexeme))
+                events.append(self._make_fault(
+                    "ILLEGAL_TRANSITION", f"unexpected {tok.kind.value} in WARMUP",
+                    tok.char_start, tok.char_end, tok.raw_lexeme,
+                    byte_start=tok.byte_start if tok.byte_start >= 0 else tok.char_start,
+                    byte_end=tok.byte_end if tok.byte_end >= 0 else tok.char_end,
+                ))
             return
 
         if self._state == MachineState.VERIFY_WAIT:
@@ -173,6 +215,10 @@ class OrbitCommandMachine:
                 frame = SealedTelecommandFrame(
                     hdr, payload, canon, crc, self._early_emitted, not (isinstance(op, str) and op in self._read_only),
                     self._frame_start, tok.char_end, self._payload_start, self._payload_end,
+                    frame_byte_start=self._frame_byte_start,
+                    frame_byte_end=tok.byte_end if tok.byte_end >= 0 else tok.char_end,
+                    payload_byte_start=self._payload_byte_start,
+                    payload_byte_end=self._payload_byte_end,
                 )
                 self._sealed_count += 1
                 self._clear_frame_state()
@@ -261,6 +307,7 @@ class OrbitCommandMachine:
                 self._fail_and_resync(events, "ILLEGAL_TRANSITION", f"expected '{{', got {tok.kind.value}", tok)
                 return
             self._payload_start = tok.char_start
+            self._payload_byte_start = tok.byte_start if tok.byte_start >= 0 else tok.char_start
             self._stack.append(_ContainerFrame("obj", {}, _OBJ_KEY_OR_END))
             return
 
@@ -337,4 +384,5 @@ class OrbitCommandMachine:
         if not self._stack:
             self._completed_payload = closed.data
             self._payload_end = tok.char_end
+            self._payload_byte_end = tok.byte_end if tok.byte_end >= 0 else tok.char_end
             self._state = MachineState.VERIFY_WAIT

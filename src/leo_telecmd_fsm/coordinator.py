@@ -98,6 +98,7 @@ class _PassPipeline:
     tokenizer: DirectiveTokenizer
     machine: OrbitCommandMachine
     lock: threading.RLock = field(default_factory=threading.RLock)
+    anomaly_byte_offsets: set[int] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -185,6 +186,7 @@ class TelecommandCoordinator:
                 dec = pipe.decoder.feed(chunk.payload)
                 decoded_chars += dec.char_length
                 anomalies.extend(dec.anomalies)
+                self._record_decoder_anomalies(pipe, dec.anomalies, faults)
                 toks = pipe.tokenizer.feed_decoded(dec)
                 tokens_produced += len(toks)
                 self._dispatch_tokens(pipe, toks, chunk.byte_offset, is_cur, bound_ver, active_ver, early_emits, decisions, faults)
@@ -192,6 +194,7 @@ class TelecommandCoordinator:
                     tail_dec = pipe.decoder.finish()
                     decoded_chars += tail_dec.char_length
                     anomalies.extend(tail_dec.anomalies)
+                    self._record_decoder_anomalies(pipe, tail_dec.anomalies, faults)
                     tail_toks = pipe.tokenizer.feed_decoded(tail_dec) + pipe.tokenizer.finish()
                     tokens_produced += len(tail_toks)
                     self._dispatch_tokens(pipe, tail_toks, chunk.byte_offset + len(chunk.payload), is_cur, bound_ver, active_ver, early_emits, decisions, faults)
@@ -201,6 +204,31 @@ class TelecommandCoordinator:
                 session_id, pipe.sat_id, pipe.bound_ephemeris_version, decoded_chars, tokens_produced,
                 tuple(anomalies), tuple(early_emits), tuple(decisions), tuple(faults), self.ingress.get_session(session_id).status.value,
             )
+
+    def _record_decoder_anomalies(
+        self,
+        pipe: _PassPipeline,
+        anomalies: tuple[ByteSpanAnomaly, ...],
+        faults: list[QuarantineRecord],
+    ) -> None:
+        """Persist malformed/truncated UTF-8 bytes with absolute stream offsets.
+
+        The decoder reports split-independent byte offsets; recording them here
+        guarantees the query interface can locate the original bad byte no
+        matter how the transport sliced the stream. BOM stripping is metadata,
+        not a malformed frame, so it is intentionally not quarantined.
+        """
+        for anomaly in anomalies:
+            if anomaly.kind == "BOM_STRIPPED":
+                continue
+            if anomaly.byte_offset in pipe.anomaly_byte_offsets:
+                continue
+            pipe.anomaly_byte_offsets.add(anomaly.byte_offset)
+            faults.append(self.bad_sink.quarantine_byte_anomaly(
+                pipe.session_id, pipe.sat_id, pipe.bound_ephemeris_version,
+                anomaly.kind, anomaly.byte_offset, anomaly.char_offset,
+                anomaly.raw_hex, anomaly.detail,
+            ))
 
     def _dispatch_tokens(
         self,
@@ -224,8 +252,12 @@ class TelecommandCoordinator:
                 ))
             elif isinstance(ev, FrameSealedEvent):
                 verdict = self.shield.inspect_frame(ev.frame, pipe.bound_ephemeris_version, session_sat_id=pipe.sat_id)
-                decisions.append(self.commit_gate.arbitrate_and_commit(pipe.session_id, ev.frame, verdict, byte_offset=byte_offset))
+                decisions.append(self.commit_gate.arbitrate_and_commit(pipe.session_id, ev.frame, verdict, byte_offset=ev.frame.frame_byte_start))
             elif isinstance(ev, ProtocolFaultEvent):
+                # A replacement-char WARMUP fault duplicates the already recorded
+                # malformed-UTF-8 quarantine; skip it to avoid double counting.
+                if ev.reason_code == "ILLEGAL_TRANSITION" and ev.byte_start in pipe.anomaly_byte_offsets:
+                    continue
                 faults.append(self.bad_sink.quarantine_fault(pipe.session_id, pipe.sat_id, pipe.bound_ephemeris_version, ev, byte_offset=byte_offset))
                 if ev.reason_code == "PASS_CANCELLED_PARTIAL":
                     self.ingress.cancel_pass(pipe.session_id)
@@ -240,7 +272,7 @@ class TelecommandCoordinator:
             state, dropped = self.ingress.cancel_pass(session_id)
             stats = pipe.decoder.stats()
             quarantined: list[QuarantineRecord] = []
-            for ev in pipe.machine.cancel(char_offset=stats.chars_emitted, reason=reason):
+            for ev in pipe.machine.cancel(char_offset=stats.chars_emitted, reason=reason, byte_offset=stats.bytes_consumed):
                 if isinstance(ev, ProtocolFaultEvent):
                     quarantined.append(self.bad_sink.quarantine_fault(session_id, pipe.sat_id, pipe.bound_ephemeris_version, ev, byte_offset=stats.bytes_consumed))
             if dropped:

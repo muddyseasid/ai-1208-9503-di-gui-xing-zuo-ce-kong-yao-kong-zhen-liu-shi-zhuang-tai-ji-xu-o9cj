@@ -49,6 +49,7 @@ class IncrementalWireDecoder:
         char_start = self._char_offset
         byte_start = self._byte_offset
         out_parts: list[str] = []
+        byte_starts: list[int] = []
         anomalies: list[ByteSpanAnomaly] = []
         combining_before = self._combining_marks
 
@@ -79,10 +80,10 @@ class IncrementalWireDecoder:
                     self._bom_decided = True
                     buffered = bytes(self._bom_buf)
                     self._bom_buf.clear()
-                    self._decode_bytes(buffered, out_parts, anomalies)
+                    self._decode_bytes(buffered, out_parts, anomalies, byte_starts)
 
         if idx < total and self._bom_decided:
-            self._decode_bytes(raw[idx:], out_parts, anomalies)
+            self._decode_bytes(raw[idx:], out_parts, anomalies, byte_starts)
 
         text = "".join(out_parts)
         return DecodedChunk(
@@ -93,12 +94,14 @@ class IncrementalWireDecoder:
             byte_end=self._byte_offset,
             anomalies=tuple(anomalies),
             combining_marks_in_chunk=self._combining_marks - combining_before,
+            char_byte_starts=tuple(byte_starts),
         )
 
     def finish(self) -> DecodedChunk:
         char_start = self._char_offset
         byte_start = self._byte_offset
         out_parts: list[str] = []
+        byte_starts: list[int] = []
         anomalies: list[ByteSpanAnomaly] = []
         combining_before = self._combining_marks
 
@@ -107,10 +110,11 @@ class IncrementalWireDecoder:
             if self._bom_buf:
                 buffered = bytes(self._bom_buf)
                 self._bom_buf.clear()
-                self._decode_bytes(buffered, out_parts, anomalies)
+                self._decode_bytes(buffered, out_parts, anomalies, byte_starts)
 
         if self._pending:
             bad = bytes(self._pending)
+            start_off = self._pending_start_byte
             self._pending.clear()
             self._expected_len = 0
             self._invalid_replacements += 1
@@ -118,13 +122,14 @@ class IncrementalWireDecoder:
             anomalies.append(
                 ByteSpanAnomaly(
                     kind="TRUNCATED_UTF8_EOF",
-                    byte_offset=self._pending_start_byte,
+                    byte_offset=start_off,
                     char_offset=self._char_offset,
                     raw_hex=bad.hex(),
                     detail=f"incomplete {len(bad)}-byte UTF-8 sequence at EOF",
                 )
             )
             out_parts.append(_REPLACEMENT)
+            byte_starts.append(start_off)
             self._char_offset += 1
 
         return DecodedChunk(
@@ -135,6 +140,7 @@ class IncrementalWireDecoder:
             byte_end=self._byte_offset,
             anomalies=tuple(anomalies),
             combining_marks_in_chunk=self._combining_marks - combining_before,
+            char_byte_starts=tuple(byte_starts),
         )
 
     def _decode_bytes(
@@ -142,6 +148,7 @@ class IncrementalWireDecoder:
         chunk: bytes,
         out_parts: list[str],
         anomalies: list[ByteSpanAnomaly],
+        byte_starts: list[int],
     ) -> None:
         i = 0
         n = len(chunk)
@@ -150,9 +157,11 @@ class IncrementalWireDecoder:
                 j = i + 1
                 while j < n and chunk[j] < 0x80:
                     j += 1
+                run_start = self._byte_offset
                 ascii_run = chunk[i:j].decode("ascii")
                 out_parts.append(ascii_run)
                 run_len = j - i
+                byte_starts.extend(range(run_start, run_start + run_len))
                 self._byte_offset += run_len
                 self._char_offset += run_len
                 i = j
@@ -162,6 +171,7 @@ class IncrementalWireDecoder:
             if not self._pending:
                 if b < 0x80:
                     out_parts.append(chr(b))
+                    byte_starts.append(self._byte_offset)
                     self._byte_offset += 1
                     self._char_offset += 1
                     i += 1
@@ -188,7 +198,7 @@ class IncrementalWireDecoder:
                     i += 1
                 else:
                     kind = "OVERLONG_UTF8" if b in (0xC0, 0xC1) else "INVALID_UTF8_BYTE"
-                    self._emit_replacement(bytes((b,)), self._byte_offset, kind, out_parts, anomalies)
+                    self._emit_replacement(bytes((b,)), self._byte_offset, kind, out_parts, anomalies, byte_starts)
                     self._byte_offset += 1
                     i += 1
             else:
@@ -200,9 +210,11 @@ class IncrementalWireDecoder:
                     i += 1
                     if len(self._pending) == self._expected_len:
                         ch = bytes(self._pending).decode("utf-8")
+                        start_off = self._pending_start_byte
                         self._pending.clear()
                         self._expected_len = 0
                         out_parts.append(ch)
+                        byte_starts.append(start_off)
                         self._char_offset += 1
                         self._multibyte_chars += 1
                         if unicodedata.combining(ch) != 0:
@@ -213,7 +225,7 @@ class IncrementalWireDecoder:
                     self._pending.clear()
                     self._expected_len = 0
                     kind = "SURROGATE_UTF8" if bad_prefix[0] == 0xED and b >= 0xA0 else "INVALID_UTF8_BYTE"
-                    self._emit_replacement(bad_prefix, start_off, kind, out_parts, anomalies)
+                    self._emit_replacement(bad_prefix, start_off, kind, out_parts, anomalies, byte_starts)
 
     def _start_multibyte(self, lead: int, expected: int, second_lo: int, second_hi: int) -> None:
         self._pending_start_byte = self._byte_offset
@@ -230,6 +242,7 @@ class IncrementalWireDecoder:
         kind: str,
         out_parts: list[str],
         anomalies: list[ByteSpanAnomaly],
+        byte_starts: list[int],
     ) -> None:
         self._invalid_replacements += 1
         anomalies.append(
@@ -242,4 +255,5 @@ class IncrementalWireDecoder:
             )
         )
         out_parts.append(_REPLACEMENT)
+        byte_starts.append(byte_offset)
         self._char_offset += 1

@@ -138,6 +138,14 @@ class UplinkCommitGate:
             for pending, frame, _ in removed
         ]
 
+    @staticmethod
+    def _frame_byte_start(frame: SealedTelecommandFrame) -> int:
+        return frame.frame_byte_start if frame.frame_byte_start >= 0 else frame.frame_span_start
+
+    @staticmethod
+    def _frame_byte_end(frame: SealedTelecommandFrame) -> int:
+        return frame.frame_byte_end if frame.frame_byte_end >= 0 else frame.frame_span_end
+
     def _commit_verified(
         self,
         session_id: str,
@@ -153,7 +161,7 @@ class UplinkCommitGate:
             entry, wm, was_dup = self._store.commit_uplink_atomic(
                 verdict.idempotency_key, session_id, frame.header.sat_id, frame.header.seq, ver,
                 frame.opcode, risk_tier.value, target_disp.value, frame.canonical_json, frame.computed_crc32,
-                frame.frame_span_start, frame.frame_span_end, expected_lock_revision=expected_rev,
+                self._frame_byte_start(frame), self._frame_byte_end(frame), expected_lock_revision=expected_rev,
             )
         except VersionConflictError as exc:
             return self._quarantine_decision(session_id, frame, ver, "STALE_EPHEMERIS_VERSION", str(exc), byte_offset)
