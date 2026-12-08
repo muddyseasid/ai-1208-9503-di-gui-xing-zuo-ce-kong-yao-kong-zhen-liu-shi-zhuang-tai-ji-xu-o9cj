@@ -1,0 +1,29 @@
+{
+  "max_session_buffer_bytes": 65536,
+  "max_global_buffer_bytes": 524288,
+  "max_nesting_depth": 12,
+  "max_token_chars": 16384,
+  "max_header_attrs": 16,
+  "max_quarantine_excerpt_chars": 240,
+  "default_ephemeris_version": "ephem-2026.12-r1",
+  "default_max_delta_v_mps": 12.5,
+  "default_max_slew_deg": 45.0,
+  "default_max_burn_sec": 180.0,
+  "read_only_opcodes": [
+    "TELEM_PING",
+    "ORBIT_EPHEM_READ",
+    "THERMAL_POLL",
+    "POWER_STATUS"
+  ],
+  "routine_opcodes": [
+    "TRANSPONDER_TUNE",
+    "BEACON_RATE_SET",
+    "PAYLOAD_WINDOW_CFG"
+  ],
+  "critical_opcodes": [
+    "ORBIT_BURN",
+    "ATTITUDE_SLEW",
+    "THRUSTER_ARM",
+    "SAFE_MODE_RESET"
+  ]
+}

@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "leo-telecmd-fsm"
+version = "0.1.0"
+description = "Incremental streaming telecommand protocol state machine and replay shield for LEO satellite passes."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.unittest]
+start-directory = "tests"
+pattern = "test_*.py"
